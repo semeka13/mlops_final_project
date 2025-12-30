@@ -1,0 +1,15 @@
+FROM apache/airflow:2.8.0-python3.11
+
+USER root
+RUN apt-get update && apt-get install -y \
+    gcc \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+USER airflow
+COPY --chown=airflow:root airflow/requirements.txt /opt/airflow/requirements.txt
+RUN pip install --no-cache-dir -r /opt/airflow/requirements.txt
+COPY --chown=airflow:root airflow/dags/ /opt/airflow/dags/
+COPY --chown=airflow:root app/ /opt/airflow/app/
+COPY --chown=airflow:root config.yaml /opt/airflow/config.yaml
+

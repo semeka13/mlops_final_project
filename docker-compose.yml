@@ -1,0 +1,291 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: sentiment_postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: sentiment_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sentiment_network
+
+  init_db:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.init_db
+    container_name: sentiment_init_db
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: sentiment_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sentiment_network
+
+  rabbitmq:
+    image: rabbitmq:3.12-management-alpine
+    container_name: sentiment_rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - sentiment_network
+
+  ml_service:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ml_service
+    container_name: sentiment_ml_service
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: sentiment_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./models:/app/models
+      - ./data:/app/data:ro
+    ports:
+      - "8000:8000"
+    depends_on:
+      init_db:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - sentiment_network
+
+  consumer:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.consumer
+    container_name: sentiment_consumer
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: sentiment_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASSWORD: guest
+      ML_SERVICE_HOST: ml_service
+      ML_SERVICE_PORT: 8000
+    depends_on:
+      ml_service:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: on-failure
+    networks:
+      - sentiment_network
+
+  streamlit:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ui
+    container_name: sentiment_ui
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: sentiment_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASSWORD: guest
+      ML_SERVICE_HOST: ml_service
+      ML_SERVICE_PORT: 8000
+    volumes:
+      - ./data:/app/data:ro
+    ports:
+      - "8501:8501"
+    depends_on:
+      ml_service:
+        condition: service_healthy
+    networks:
+      - sentiment_network
+
+  airflow_postgres:
+    image: postgres:15-alpine
+    container_name: sentiment_airflow_postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sentiment_network
+
+  airflow-webserver:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.airflow
+    container_name: sentiment_airflow_webserver
+    command: webserver
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow_postgres:5432/airflow
+      AIRFLOW__CORE__FERNET_KEY: 'zTvhk9AKR1P0_D4m6N8xGbKXDLm4pJYXNT7vCuGbJQs='
+      AIRFLOW__WEBSERVER__SECRET_KEY: 'your-secret-key-here'
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: sentiment_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      ML_SERVICE_URL: http://ml_service:8000
+      TRAIN_DATA_PATH: /app/data/train.csv
+      MODELS_DIR: /app/models
+      RAW_DATA_DIR: /app/data/raw
+      TEXT_COLUMN: review_text
+      LABEL_COLUMN: class_index
+      SAMPLE_SIZE: '100000'
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./models:/app/models
+      - ./data:/app/data
+      - airflow_logs:/opt/airflow/logs
+    ports:
+      - "8080:8080"
+    depends_on:
+      airflow_postgres:
+        condition: service_healthy
+      ml_service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - sentiment_network
+
+  airflow-scheduler:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.airflow
+    container_name: sentiment_airflow_scheduler
+    command: scheduler
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow_postgres:5432/airflow
+      AIRFLOW__CORE__FERNET_KEY: 'zTvhk9AKR1P0_D4m6N8xGbKXDLm4pJYXNT7vCuGbJQs='
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: sentiment_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      ML_SERVICE_URL: http://ml_service:8000
+      TRAIN_DATA_PATH: /app/data/train.csv
+      MODELS_DIR: /app/models
+      RAW_DATA_DIR: /app/data/raw
+      TEXT_COLUMN: review_text
+      LABEL_COLUMN: class_index
+      SAMPLE_SIZE: '100000'
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./models:/app/models
+      - ./data:/app/data
+      - airflow_logs:/opt/airflow/logs
+    depends_on:
+      airflow-webserver:
+        condition: service_healthy
+    networks:
+      - sentiment_network
+
+  airflow-init:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.airflow
+    container_name: sentiment_airflow_init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db init
+        airflow users create \
+          --username admin \
+          --password admin \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@example.com || true
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow_postgres:5432/airflow
+      AIRFLOW__CORE__FERNET_KEY: 'zTvhk9AKR1P0_D4m6N8xGbKXDLm4pJYXNT7vCuGbJQs='
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    depends_on:
+      airflow_postgres:
+        condition: service_healthy
+    networks:
+      - sentiment_network
+
+  grafana:
+    image: grafana/grafana:10.2.3
+    container_name: sentiment_grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sentiment_network
+
+volumes:
+  postgres_data:
+  rabbitmq_data:
+  airflow_postgres_data:
+  airflow_logs:
+  grafana_data:
+
+networks:
+  sentiment_network:
+    driver: bridge
+
